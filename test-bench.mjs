@@ -184,6 +184,9 @@ test('signature: blind entries, a sandboxed gallery, and judges averaged on reve
   fs.writeFileSync(path.join(one.folder, 'scores', 'c.json'), JSON.stringify({ judge: 'ann', prompt: hash, scores: { [one.blind]: 9, [two.blind]: 11 } }));
   const r = reveal(dir, prompt);
   assert.deepEqual(r.rows.map((x) => [x.model, x.judges, Number(x.score.toFixed(2))]), [['fake', 2, 8.27], ['fake-2', 1, 6]]);
+  const published = fs.readFileSync(path.join(dir, 'results', `signature-${r.prompt}.json`), 'utf8');
+  assert.equal(JSON.parse(published).judges, 2);
+  assert.doesNotMatch(published, /"(?:Ann|Bo|ann)"/);
 });
 
 test('report writes the leaderboard, and the command line checks a split', () => {

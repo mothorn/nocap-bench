@@ -28,9 +28,9 @@ When I write a new final, the old one becomes public practice, so the private se
 
 ## How a score is made
 - Each task gets k tries (5 by default) with seeds 0 to k-1. A task's score is the share of tries that were right, and a track's score is the average over its tasks.
-- The **NoCap Score** is the average of the track scores, out of 100, with a 95% confidence interval (±1.96 standard errors). Tasks from the same family can rise and fall together, so the standard error is clustered by family ([Miller 2024](https://arxiv.org/abs/2411.00640)).
-- **pass^k** is the share of tasks a model got right on every try. It measures consistency ([tau-bench](https://arxiv.org/abs/2406.12045)).
-- **Cap rate** is the share of answers that were wrong and given with 80% or more confidence. A missing confidence counts as full confidence. I also report the calibration error (10 bins) and the Brier score.
+- The NoCap Score is the average of the track scores, out of 100, with a 95% confidence interval (±1.96 standard errors). Tasks from the same family can rise and fall together, so the standard error is clustered by family ([Miller 2024](https://arxiv.org/abs/2411.00640)).
+- pass^k is the share of tasks a model got right on every try. It measures consistency ([tau-bench](https://arxiv.org/abs/2406.12045)).
+- The cap rate is the share of answers that were wrong and given with 80% or more confidence. A missing confidence counts as full confidence. I also report the calibration error (10 bins) and the Brier score.
 - Tokens, time and cost are reported per try, because a score means more next to what it cost ([ARC Prize](https://arcprize.org/arc-agi/2)).
 - `compare` measures the difference between two models on the tasks they share, which cancels the noise they have in common. If the 95% interval crosses zero, it reports "too close to call".
 
@@ -48,7 +48,7 @@ Task counts matter. At a 50% score, 100 tasks give about ±9.8 points and 400 gi
    Terminal-Bench runs an agent that tries to cheat every task, and DeepSWE caught agents reading the real fix from git history. `test-runner.mjs` checks that faked results, early exits and reading the tests all fail here.
 4. Someone other than the author checks every task (`checked_by`). Humanity's Last Exam shows why: keeping only questions that models fail also keeps wrong answer keys, and reviews found roughly 18 to 29% of its biology and chemistry keys were wrong ([HLE](https://arxiv.org/abs/2501.14249), [FutureHouse](https://www.futurehouse.org/research-announcements/hle-exam)).
 5. Questions come in variants. An answer task can carry reworded versions with new numbers, and the tries rotate through them. GSM-Symbolic showed scores drop when only the numbers change ([GSM-Symbolic](https://arxiv.org/abs/2410.05229)).
-6. Every task carries a canary string, so anyone training models can filter the bench out, as BIG-bench did. `filter.mjs` finds training text that is too close to a bench task. Hyperal's training data goes through it, and no model is ever trained or tuned on any of the bench.
+6. Every task carries a canary string, so anyone training models can filter the bench out, as BIG-bench did. `filter.mjs` finds training text that is too close to a bench task. Hyperal's training data goes through it before every training run, and no model is ever trained or tuned on any of the bench.
 7. The set is calibrated.
    - `audit` flags tasks that every model solves (no signal), tasks no model solves (recheck the key) and tasks that stronger models fail more often. In one study, up to 84% of the questions that last check flagged had real flaws ([item analysis](https://arxiv.org/abs/2511.16842)).
    - I keep the top score between 50 and 70%, as Aider Polyglot tuned its set for headroom ([Aider](https://aider.chat/2024/12/21/polyglot.html)).
@@ -58,7 +58,7 @@ Task counts matter. At a 50% score, 100 tasks give about ±9.8 points and 400 gi
 11. Every task records the date it was written. Results keep per-task scores, so a model can be rescored on only the tasks written after its release, which is LiveCodeBench's defence against contamination ([LiveCodeBench](https://arxiv.org/abs/2403.07974)).
 
 ## Writing tasks
-Tasks are written by people (me and friends) or by a neutral model that isn't a base or teacher of any Hyperal model (gpt-oss-120b or Gemma 4). A second person or model checks each one. Each task is one object in `questions.json`:
+Tasks are written by people (me and friends) or by a neutral model that isn't a base or teacher of any Hyperal model (such as gpt-oss-120b). A second person or model checks each one. Each task is one object in `questions.json`:
 
 | Field | For | Meaning |
 |---|---|---|
@@ -79,12 +79,12 @@ It needs macOS (the runner's sandbox is `sandbox-exec`), Node 24.2 or newer, and
 
 ```bash
 node bench.mjs check practice
-node bench.mjs run final --model hyperal-spark-1.0:135b --think high
+NOCAP_MAX_GB=70 node bench.mjs run final --model hyperal-spark-1.0:131b --think high
 node bench.mjs run semi --api openai --url https://example.com/v1 --key-env SOME_API_KEY --model some-model --price-in 3 --price-out 15
 node bench.mjs compare results/final/a.json results/final/b.json
 node bench.mjs audit final
 node bench.mjs report
-node bench.mjs signature --model hyperal-spark-1.0:135b
+NOCAP_MAX_GB=70 node bench.mjs signature --model hyperal-spark-1.0:131b
 node bench.mjs gallery
 node bench.mjs reveal
 ```
