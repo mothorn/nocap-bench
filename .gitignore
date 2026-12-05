@@ -1,0 +1,13 @@
+# Allowlist: only what's listed below is published. Sealed splits, run logs, reserve prompts and notes stay on my Mac.
+/*
+!/.gitignore
+!/LICENSE
+!/README.md
+!/AGENT-TRACK.md
+!/LEADERBOARD.md
+!/*.mjs
+!/practice/
+!/results/
+!/signature/
+/signature/reserve/
+.DS_Store
