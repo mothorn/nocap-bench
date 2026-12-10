@@ -17,22 +17,21 @@ export function readRequest(body) {
     messages: j.messages.map((m) => ({ role: m.role, chars: JSON.stringify(m).length, hash: hash(m) })),
     tools: (j.tools ?? []).map((t) => t.function?.name ?? t.name).filter(Boolean),
     toolsHash: hash(j.tools ?? []),
-    options: j.options ?? null,
     chars: body.length,
   };
 }
 
-// The reply, from OpenAI-style server-sent events, Ollama's own JSON lines, or one JSON object.
+// The reply, from OpenAI-style server-sent events or one JSON object. llama.cpp's server adds its timings, and reports
+// an error that happens mid-stream (such as the GPU running out of memory) as an event after a 200 status.
 export function readReply(body) {
-  const r = { text: '', thinkingChars: 0, toolCalls: [], finish: null, promptTokens: null, outputTokens: null, cachedTokens: null, promptMs: null };
-  const parts = /^\s*data:/m.test(body) ? body.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).filter((l) => l && l !== '[DONE]').map(parse)
-    : body.includes('\n') && body.trim().split('\n').every((l) => parse(l) !== undefined) ? body.trim().split('\n').map(parse) : [parse(body)];
+  const r = { text: '', thinkingChars: 0, toolCalls: [], finish: null, promptTokens: null, outputTokens: null, cachedTokens: null, promptMs: null, error: null };
+  const parts = /^\s*data:/m.test(body) ? body.split('\n').filter((l) => l.startsWith('data:')).map((l) => l.slice(5).trim()).filter((l) => l && l !== '[DONE]').map(parse) : [parse(body)];
   const byIndex = new Map();
   for (const p of parts.filter(Boolean)) {
-    const c = p.choices?.[0], d = c?.delta ?? c?.message ?? p.message;
+    const c = p.choices?.[0], d = c?.delta ?? c?.message;
     if (d) {
       r.text += d.content ?? '';
-      r.thinkingChars += (d.reasoning ?? d.reasoning_content ?? d.thinking ?? '').length;
+      r.thinkingChars += (d.reasoning ?? d.reasoning_content ?? '').length;
       for (const [i, t] of (d.tool_calls ?? []).entries()) {
         const k = t.index ?? (c?.delta ? i : byIndex.size), cur = byIndex.get(k) ?? { name: '', args: '' };
         cur.name += t.function?.name ?? '';
@@ -40,10 +39,11 @@ export function readReply(body) {
         byIndex.set(k, cur);
       }
     }
-    r.finish = c?.finish_reason ?? p.done_reason ?? r.finish;
+    r.finish = c?.finish_reason ?? r.finish;
     const u = p.usage;
     if (u) [r.promptTokens, r.outputTokens, r.cachedTokens] = [u.prompt_tokens, u.completion_tokens, u.prompt_tokens_details?.cached_tokens ?? r.cachedTokens];
-    if (p.prompt_eval_count != null) [r.promptTokens, r.outputTokens, r.promptMs] = [p.prompt_eval_count, p.eval_count, p.prompt_eval_duration / 1e6];
+    if (typeof p.timings?.prompt_ms === 'number') r.promptMs = p.timings.prompt_ms;
+    if (p.error) r.error = String(p.error.message ?? p.error).slice(0, 300);
   }
   r.toolCalls = [...byIndex.values()].map((t) => ({ name: t.name, args: canonical(t.args) }));
   return r;
@@ -58,17 +58,17 @@ export function isTextToolCall(reply, tools = []) {
   return TEXT_CALL.test(reply.text) || tools.some((t) => new RegExp(`(?:^|[\\s\`])${t.replace(/\W/g, '\\$&')}\\s*\\(\\s*\\{`, 'm').test(reply.text));
 }
 
-// Only what a harness needs to list models and chat. The rest of Ollama's API would let an agent download from the
-// internet (pull), delete models, or load a second model on a Mac that holds one, so it's refused, and so is any
-// chat with a model other than the one under test.
-const ALLOWED = /^(?:(?:GET|HEAD) \/(?:api\/(?:tags|version|ps)|v1\/models(?:\/[^?]*)?)?|POST \/(?:api\/(?:show|chat|generate)|v1\/(?:chat\/completions|completions)))(?:\?.*)?$/;
+// Only what a harness needs to list models and chat. The rest of Docker Model Runner's API would let an agent download
+// from the internet (pull), delete models, change a model's context, or load or unload models on a Mac that holds one,
+// so it's refused, and so is any chat with a model other than the one under test.
+const ALLOWED = /^(?:(?:GET|HEAD) \/engines\/v1\/models(?:\/[^?]*)?|POST \/engines\/v1\/chat\/completions)(?:\?.*)?$/;
 export function refusal(method, url, body, model) {
   if (!ALLOWED.test(`${method} ${url}`)) return 'endpoint not allowed';
-  const asked = method === 'POST' && !/\/api\/show/.test(url) ? parse(body)?.model : undefined;
+  const asked = method === 'POST' ? parse(body)?.model : undefined;
   return model && asked !== undefined && asked !== model ? `model ${String(asked).slice(0, 80)} is not the one under test` : null;
 }
 
-export function startProxy({ target = 'http://127.0.0.1:11434', log, model = null }) {
+export function startProxy({ target = 'http://127.0.0.1:12434', log, model = null }) {
   const up = new URL(target);
   // A try stopped for memory is set aside by moving its folder, and a reply that ends after that has nowhere to go.
   const append = (line) => { try { fs.appendFileSync(log, line); } catch (e) { if (e.code !== 'ENOENT') throw e; } };
@@ -127,8 +127,8 @@ export const readLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'u
 //                  context (numCtx), or the prompt shrank although the conversation only grew and might no longer fit,
 //                  or the prompt has fewer tokens than an eighth of the request's characters (code and JSON run about 4
 //                  characters a token)
-//   overflows      requests the server refused because the prompt didn't fit (Ollama answers 400 when the newest message
-//                  alone is too long; older messages it drops silently, which counts as a truncation)
+//   overflows      requests the server refused because the prompt didn't fit (llama.cpp's server answers 400; a server
+//                  that drops older messages silently instead counts as a truncation)
 //   prefixChanges  requests that don't start with everything the previous request of the conversation sent, so the
 //                  server's prompt cache can't be reused
 //   rereads        requests that made the server evaluate most of a long prompt again (cached tokens, when the server
@@ -136,11 +136,14 @@ export const readLog = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'u
 //   textToolCalls  tool calls written into the reply text instead of the tool_calls field
 //   repeatedToolCalls  a tool call identical (name and arguments) to the conversation's previous tool call
 //   unfinished     replies still being generated when the harness stopped or was stopped (not counted as requests)
+// A refusal for length, in llama.cpp's words ("exceeds the available context size") or those of the logs saved before
+// 10 Dec 2026 ("longer than the context length").
+export const tooLong = (e) => e.status === 400 && /context (?:length|size)/i.test(e.error ?? '');
 export function analyze(entries, { numCtx = null, margin = 64 } = {}) {
-  const chats = entries.filter((e) => e.request && e.reply && e.status === 200 && !e.unfinished);
+  const chats = entries.filter((e) => e.request && e.reply && e.status === 200 && !e.unfinished && !e.reply.error);
   const convs = new Map(), c = { requests: chats.length, truncations: 0, prefixChanges: 0, rereads: 0, textToolCalls: 0, repeatedToolCalls: 0, toolCalls: 0,
-    refused: entries.filter((e) => e.refused).length, overflows: entries.filter((e) => e.status === 400 && /context length/i.test(e.error ?? '')).length,
-    unfinished: entries.filter((e) => e.unfinished).length, errors: entries.filter((e) => e.status !== 200 && !e.refused).length };
+    refused: entries.filter((e) => e.refused).length, overflows: entries.filter(tooLong).length,
+    unfinished: entries.filter((e) => e.unfinished).length, errors: entries.filter((e) => (e.status !== 200 && !e.refused) || (!e.unfinished && e.reply?.error)).length };
   for (const e of chats) {
     const { messages, toolsHash, tools } = e.request, rep = e.reply, key = hash(messages.slice(0, 2).map((m) => m.hash));
     const prev = convs.get(key), pm = prev?.e.request.messages;

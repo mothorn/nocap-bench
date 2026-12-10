@@ -127,7 +127,7 @@ Tasks are written by people (me and friends), taken from human-written open sour
 The tests follow `runner.mjs`. Python tests are top-level `def test_<name>():` functions with no arguments that use `assert`. JavaScript and TypeScript tests call `test(name, fn)` and throw on failure. Tests should only call what the prompt names, and they should check result types and values.
 
 ## Running it
-It needs macOS (the runner's sandbox is `sandbox-exec`), Node 24.2 or newer, and Python 3 for Python tasks. From the repository root:
+It needs macOS (the runner's sandbox is `sandbox-exec`), Node 24.2 or newer, Python 3 for Python tasks, and Docker Desktop with Docker Model Runner for local models. From the repository root:
 
 ```bash
 node bench.mjs check practice
@@ -139,14 +139,14 @@ node bench.mjs report
 NOCAP_MAX_GB=70 node bench.mjs signature --model hyperal-spark-1.0:131b
 node bench.mjs gallery
 node bench.mjs reveal
-node bench.mjs agent practice --model gemma4:12b-it-q4_K_M --harness opencode --ctx 32k --k 2
+node bench.mjs agent practice --model hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M --harness opencode --ctx 32k --k 2
 node bench.mjs recount
 ```
 
-`run` saves a summary in `results/<split>/` (scores by task id, no task text) and every reply in `runs/<split>/`, which is never published. `report` rebuilds `LEADERBOARD.md`. For the signature test, `gallery` builds the judging page and judges put their score files in the entry folder's `scores/`. Ollama runs load one model at a time and refuse anything over 11 GB, the safe limit on my 16 GB Mac (`NOCAP_MAX_GB` changes it). `agent` runs a coding agent on every agent-track task and saves every request in `agent-runs/`, which isn't published, and `recount` checks every agent-track number against those logs. The agent track also needs OpenCode 2.4.5 and Pi 1.8.0 in `tools/` (`npm install --prefix tools/opencode --ignore-scripts --save-exact @opencode/cli@2.4.5`, and the same for `@earendil-works/pi-coding-agent@1.8.0` in `tools/pi`). `node --test` runs the checks: the bench against a fake model server, the runner and the agent sandbox against code that tries to cheat or escape, and the measuring proxy's counts.
+`run` saves a summary in `results/<split>/` (scores by task id, no task text) and every reply in `runs/<split>/`, which is never published. `report` rebuilds `LEADERBOARD.md`. For the signature test, `gallery` builds the judging page and judges put their score files in the entry folder's `scores/`. Local models run on Docker Model Runner (`--api docker`, the default). A local run loads one model at a time, refuses anything over 11 GB, the safe limit on my 16 GB Mac (`NOCAP_MAX_GB` changes it), and sets the model's context before its first request: 32K tokens, or 4K with `--ctx 4k`. Without that, Docker Model Runner loads a model at its full trained context, and for Qwen 3.5 9B that ran my Mac's GPU out of memory. `agent` runs a coding agent on every agent-track task and saves every request in `agent-runs/`, which isn't published, and `recount` checks every agent-track number against those logs. The agent track also needs OpenCode 2.4.5 and Pi 1.8.0 in `tools/` (`npm install --prefix tools/opencode --ignore-scripts --save-exact @opencode/cli@2.4.5`, and the same for `@earendil-works/pi-coding-agent@1.8.0` in `tools/pi`). `node --test` runs the checks: the bench against a fake model server, the runner and the agent sandbox against code that tries to cheat or escape, and the measuring proxy's counts.
 
-## Status (6 Dec 2026)
-The grader, the statistics, the signature gallery, the sandboxed runner, the training filter, the agent-track prototype and their tests are built, and `node --test` passes all 42 checks. The agent track's first results are in: 160 tries of two local models with two coding agents on my 16 GB Mac. With the same model and agent, raising Ollama's context from its default of 4,096 tokens to 32K raised every setup's score, by 10 to 40 points ([AGENT-TRACK.md](AGENT-TRACK.md)). Its ten practice tasks come from Exercism. I haven't written my own tasks or the signature prompt yet, and the everyday track is still a plan.
+## Status (10 Dec 2026)
+The grader, the statistics, the signature gallery, the sandboxed runner, the training filter, the agent-track prototype and their tests are built, and `node --test` passes all 46 checks. The agent track's first results are in: 160 tries of two local models with two coding agents on my 16 GB Mac. With the same model and agent, raising Ollama's context from its default of 4,096 tokens to 32K raised every setup's score, by 10 to 40 points ([AGENT-TRACK.md](AGENT-TRACK.md)). Those runs used Ollama 0.40.18. On 10 Dec 2026 I replaced Ollama with Docker Model Runner on my Mac and moved the bench to it. The agent track's ten practice tasks come from Exercism. I haven't written my own tasks or the signature prompt yet, and the everyday track is still a plan.
 
 ## How I built it
 I designed the bench, its rules and its scoring from the research cited above. Claude Code, Anthropic's coding agent, wrote most of the code under my direction. It doesn't write tasks, and it never sees the sealed ones.

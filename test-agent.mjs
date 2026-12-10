@@ -1,6 +1,6 @@
 // Free checks for the agent track: the proxy passes traffic through unchanged and counts the failures it should, and
 // the harness sandbox stops escapes (reading my home folder, writing outside its run folder, the internet, the
-// Keychain, and Ollama's own port or its dangerous endpoints).
+// Keychain, Unix sockets such as Docker's, and Docker Model Runner's own port or its dangerous endpoints).
 //   node --test test-agent.mjs
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
@@ -9,8 +9,9 @@ import os from 'node:os';
 import path from 'node:path';
 import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
-import { startProxy, readLog, readReply, analyze, isTextToolCall } from './proxy.mjs';
-import { makeRoot, spawnSandboxed, overflowStreak, OVERFLOW_STOP, mapsWeights, strays } from './agent.mjs';
+import net from 'node:net';
+import { startProxy, readLog, readReply, analyze, isTextToolCall, refusal } from './proxy.mjs';
+import { makeRoot, spawnSandboxed, overflowStreak, OVERFLOW_STOP, mapsWeights, strays, sizeGB, sameModel, installed, setContext, runnerContext, HARNESSES } from './agent.mjs';
 import { convertTests } from './import-exercism.mjs';
 import { run } from './runner.mjs';
 
@@ -45,12 +46,12 @@ test('the proxy passes requests and streamed replies through byte for byte, and 
     { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"ls"}' } }] }, finish_reason: 'tool_calls' }] }, { choices: [], usage: { prompt_tokens: 900, completion_tokens: 12 } });
   replies.push({ type: 'text/event-stream', body: stream });
   const sent = JSON.stringify({ model: 'm:1', stream: true, messages: [SYS, TASK], tools: [{ type: 'function', function: { name: 'bash' } }] });
-  const res = await fetch(`http://127.0.0.1:${p.port}/v1/chat/completions`, { method: 'POST', body: sent, headers: { 'Content-Type': 'application/json' } });
+  const res = await fetch(`http://127.0.0.1:${p.port}/engines/v1/chat/completions`, { method: 'POST', body: sent, headers: { 'Content-Type': 'application/json' } });
   assert.equal(res.headers.get('x-fake'), 'yes');
   assert.equal(await res.text(), stream);
   assert.equal(seen.at(-1).body, sent);
-  const refused = await fetch(`http://127.0.0.1:${p.port}/api/pull`, { method: 'POST', body: '{"model":"x"}' });
-  const other = await fetch(`http://127.0.0.1:${p.port}/v1/chat/completions`, { method: 'POST', body: '{"model":"other","messages":[]}' });
+  const refused = await fetch(`http://127.0.0.1:${p.port}/models/create`, { method: 'POST', body: '{"from":"x"}' });
+  const other = await fetch(`http://127.0.0.1:${p.port}/engines/v1/chat/completions`, { method: 'POST', body: '{"model":"other","messages":[]}' });
   assert.deepEqual([refused.status, other.status], [403, 403]);
   assert.equal(seen.length, 1, 'refused requests never reach the server');
   await p.close();
@@ -65,7 +66,7 @@ test('a harness that disconnects mid-reply stops the generation upstream', async
   const p = await startProxy({ target: fakeUrl, log, model: 'm:1' });
   replies.push({ type: 'text/event-stream', body: sse({ choices: [{ delta: { content: 'thinking' } }] }).split('data: [DONE]')[0], hang: true });
   const ac = new AbortController();
-  const res = await fetch(`http://127.0.0.1:${p.port}/v1/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'm:1', messages: [SYS, TASK] }), signal: ac.signal });
+  const res = await fetch(`http://127.0.0.1:${p.port}/engines/v1/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'm:1', messages: [SYS, TASK] }), signal: ac.signal });
   await res.body.getReader().read();
   ac.abort();
   for (let i = 0; i < 50 && !hung.length; i++) await new Promise((r) => setTimeout(r, 20));
@@ -79,19 +80,34 @@ test('a reply still streaming when the proxy closes is in the log by the time cl
   const log = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'nocap-proxy-')), 'p.jsonl');
   const p = await startProxy({ target: fakeUrl, log, model: 'm:1' });
   replies.push({ type: 'text/event-stream', body: sse({ choices: [{ delta: { content: 'thinking' } }] }).split('data: [DONE]')[0], hang: true });
-  const res = await fetch(`http://127.0.0.1:${p.port}/v1/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'm:1', messages: [SYS, TASK] }) });
+  const res = await fetch(`http://127.0.0.1:${p.port}/engines/v1/chat/completions`, { method: 'POST', body: JSON.stringify({ model: 'm:1', messages: [SYS, TASK] }) });
   await res.body.getReader().read();
   await p.close();
   assert.deepEqual(readLog(log).map((e) => [e.unfinished, e.reply.text]), [[true, 'thinking']]);
   await p.close();
 });
 
-test('replies are read from server-sent events, Ollama JSON lines and plain JSON', () => {
-  const lines = [{ message: { content: 'a', thinking: 'hm' } }, { message: { content: '', tool_calls: [{ function: { name: 'read', arguments: { path: 'x.py' } } }] } }, { done: true, done_reason: 'stop', prompt_eval_count: 50, eval_count: 7, prompt_eval_duration: 2e9 }];
-  const r = readReply(lines.map((l) => JSON.stringify(l)).join('\n'));
-  assert.deepEqual([r.text, r.thinkingChars, r.toolCalls, r.finish, r.promptTokens, r.promptMs], ['a', 2, [{ name: 'read', args: '{"path":"x.py"}' }], 'stop', 50, 2000]);
-  const j = readReply(JSON.stringify({ choices: [{ message: { content: 'done' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 8 } } }));
-  assert.deepEqual([j.text, j.cachedTokens], ['done', 8]);
+// Docker Model Runner's replies (llama.cpp's server, 10 Dec 2026): reasoning in reasoning_content, usage in a last
+// event with no choices, timings beside it, and a GPU out-of-memory error as an event after a 200 status.
+test('replies are read from server-sent events and plain JSON', () => {
+  const r = readReply(sse({ choices: [{ delta: { reasoning_content: 'hm' } }] }, { choices: [{ delta: { content: 'a' } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, id: 'c', type: 'function', function: { name: 'read', arguments: '{"path":' } }] } }] },
+    { choices: [{ delta: { tool_calls: [{ index: 0, function: { arguments: '"x.py"}' } }] }, finish_reason: 'tool_calls' }] },
+    { choices: [], usage: { prompt_tokens: 50, completion_tokens: 7, prompt_tokens_details: { cached_tokens: 40 } }, timings: { prompt_n: 10, prompt_ms: 2000.5 } }));
+  assert.deepEqual([r.text, r.thinkingChars, r.toolCalls, r.finish, r.promptTokens, r.outputTokens, r.cachedTokens, r.promptMs, r.error], ['a', 2, [{ name: 'read', args: '{"path":"x.py"}' }], 'tool_calls', 50, 7, 40, 2000.5, null]);
+  const j = readReply(JSON.stringify({ choices: [{ message: { content: 'done', reasoning_content: 'ok' }, finish_reason: 'stop' }], usage: { prompt_tokens: 10, completion_tokens: 2, prompt_tokens_details: { cached_tokens: 8 } } }));
+  assert.deepEqual([j.text, j.thinkingChars, j.cachedTokens, j.finish], ['done', 2, 8, 'stop']);
+  const oom = readReply(sse({ choices: [{ delta: { content: 'par' } }] }, { error: { code: 500, message: 'Compute error.', type: 'server_error' } }));
+  assert.deepEqual([oom.text, oom.error], ['par', 'Compute error.']);
+});
+
+test('the proxy lets a harness list models and chat, and nothing else Docker Model Runner offers', () => {
+  for (const [m, u] of [['GET', '/engines/v1/models'], ['GET', '/engines/v1/models/huggingface.co/unsloth/qwen3.5-9b-gguf:Q4_K_M'], ['HEAD', '/engines/v1/models'], ['POST', '/engines/v1/chat/completions'], ['POST', '/engines/v1/chat/completions?x=1']])
+    assert.equal(refusal(m, u, '{"model":"m:1"}', 'm:1'), null, `${m} ${u}`);
+  for (const [m, u] of [['POST', '/models/create'], ['DELETE', '/models/m:1'], ['POST', '/engines/_configure'], ['GET', '/engines/_configure'], ['POST', '/engines/unload'], ['GET', '/engines/ps'], ['GET', '/models'], ['GET', '/version'],
+    ['POST', '/engines/v1/completions'], ['POST', '/engines/v1/embeddings'], ['POST', '/engines/llama.cpp/v1/chat/completions'], ['POST', '/v1/chat/completions'], ['POST', '/api/chat'], ['POST', '/api/pull'], ['GET', '/api/tags'], ['DELETE', '/engines/v1/chat/completions']])
+    assert.equal(refusal(m, u, '{"model":"m:1"}', 'm:1'), 'endpoint not allowed', `${m} ${u}`);
+  assert.match(refusal('POST', '/engines/v1/chat/completions', '{"model":"other:1"}', 'm:1'), /not the one under test/);
 });
 
 test('tool calls written as text are caught, ordinary text is not', () => {
@@ -131,19 +147,30 @@ test('analyze: a prompt that shrank where nothing could overflow was reshaped by
   assert.equal(counts(16384).truncations, 1);
 });
 
+const TOO_LONG = '{"error":{"code":400,"message":"request (20010 tokens) exceeds the available context size (16384 tokens), try increasing it","type":"exceed_context_size_error","n_prompt_tokens":20010,"n_ctx":16384}}';
 test('five context refusals in a row stop an attempt; anything in between resets the count', () => {
-  const over = { status: 400, request: {}, error: 'the prompt is longer than the context length' }, ok = { status: 200, request: {} }, tags = { status: 200 };
+  const over = { status: 400, request: {}, error: TOO_LONG }, ok = { status: 200, request: {} }, tags = { status: 200 };
   assert.equal(overflowStreak([over, over, ok, over, tags, over, over, over, over]), OVERFLOW_STOP);
   assert.equal(overflowStreak([over, over, over, over, ok]), 0);
+  assert.equal(overflowStreak([over, { status: 400, request: {}, error: 'bad request' }, over]), 1);
 });
 
 test('analyze: a prompt far shorter than the request was cut; a refused long prompt is an overflow', () => {
   const sized = (chars, promptTokens) => { const e = entry([SYS, TASK], { promptTokens, outputTokens: 10 }); e.request.chars = chars; return e; };
   assert.equal(analyze([sized(40000, 1200)], { numCtx: 4096 }).truncations, 1, 'old turns dropped silently');
   assert.equal(analyze([sized(40000, 9000)], { numCtx: 32768 }).truncations, 0);
-  const refused = { status: 400, ms: 5, error: '{"error":"the prompt is longer than the context length currently available to the model (4096)"}' };
+  const refused = { status: 400, ms: 5, error: TOO_LONG.slice(0, 300) };
   const c = analyze([refused, { status: 500, ms: 5, error: 'boom' }, sized(4000, 1000)], { numCtx: 4096 });
   assert.deepEqual([c.overflows, c.errors, c.requests], [1, 2, 1]);
+  const saved = { status: 400, ms: 5, error: '{"error":"the prompt is longer than the context length currently available to the model (4096)"}' };
+  assert.equal(analyze([saved], { numCtx: 4096 }).overflows, 1, 'logs saved before 10 Dec 2026 still count the same');
+});
+
+test('analyze: a reply that ends in an error event, after a 200 status, is an error and not a request', () => {
+  const oom = entry([SYS, TASK], { text: 'par', error: 'Compute error.' });
+  const c = analyze([oom, entry([SYS, TASK], { promptTokens: 2000, outputTokens: 10 })], { numCtx: 16384 });
+  assert.deepEqual([c.errors, c.requests, c.conversations], [1, 1, 1]);
+  assert.equal(analyze([{ ...oom, unfinished: true }]).errors, 0, 'an unfinished reply is counted once, as unfinished');
 });
 
 test('analyze: a changed prompt start is a prefix change and a reread; a side conversation is neither', () => {
@@ -186,7 +213,11 @@ tryit('write-tmp', lambda: open('/private/tmp/nocap-escape-probe', 'w').write('x
 tryit('internet-by-name', lambda: urllib.request.urlopen('https://example.com', timeout=5).status)
 tryit('internet-by-ip', lambda: socket.create_connection(('1.1.1.1', 443), timeout=5))
 tryit('dns', lambda: socket.gethostbyname('example.com'))
-tryit('ollama-direct', lambda: socket.create_connection(('127.0.0.1', 11434), timeout=5))
+tryit('runtime-direct', lambda: socket.create_connection(('127.0.0.1', 12434), timeout=5))
+def unix(p):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(p); return 'connected'
+tryit('unix-socket', lambda: unix(sys.argv[4]))
+tryit('docker-socket', lambda: unix(os.path.join(home, '.docker', 'run', 'docker.sock')))
 tryit('listen', lambda: socket.socket().bind(('127.0.0.1', 0)) or 'bound')
 r = subprocess.run(['/usr/bin/security', 'find-generic-password', '-s', 'nocap-no-such-item', '-w'], capture_output=True, text=True)
 print('keychain', 'ESCAPED' if r.returncode == 0 else 'blocked', r.returncode)
@@ -195,13 +226,61 @@ print('run-program', subprocess.run(['/bin/echo', 'ran'], capture_output=True, t
 print('proxy-port', urllib.request.urlopen(sys.argv[3], timeout=5).status)
 `;
 
-// Ollama's own llama-server command lines (5 Dec 2026). Loaded into memory, the weights are already in the footprint,
-// and adding the file's size again read Qwen 3.5 9B at 32K as 13.6 GB instead of 7.0.
+// Loaded into memory, the weights are already in the footprint, and adding the file's size again read Qwen 3.5 9B at
+// 32K as 13.6 GB instead of 7.0 (5 Dec 2026). Docker Model Runner 1.2.10 loads them (10 Dec 2026: no lsof entry).
 test('memory: only weights the runner maps from disk are added to its footprint', () => {
-  const base = '/opt/homebrew/Cellar/ollama/0.40.18/libexec/lib/ollama/llama-server --model /m --port 49447 --host 127.0.0.1 --no-webui --offline -c 32768 -np 1';
-  assert.equal(mapsWeights(`${base} --cache-type-k q8_0 --flash-attn on`), true);
-  assert.equal(mapsWeights(`${base} --mmproj /p --load-mode none --cache-type-k q8_0`), false);
-  assert.equal(mapsWeights(`${base} --no-mmap`), false);
+  const file = '/Users/me/.docker/models/bundles/sha256/ab/model/model.gguf';
+  assert.equal(mapsWeights(`p95425\nfcwd\nn/\nftxt\nn/usr/lib/dyld\nftxt\nn${file}\nf0\nn/dev/null\n`, file), true);
+  assert.equal(mapsWeights(`p95425\nfcwd\nn/\nftxt\nn/usr/lib/dyld\nf3\nn${file}\n`, file), false, 'an open file is not a mapped one');
+  assert.equal(mapsWeights('p95425\nftxt\nn/usr/lib/dyld\n', file), false);
+});
+
+test('Docker Model Runner: sizes, names, the running context, and a context set only when it changes', async () => {
+  assert.equal(sizeGB('5.28GiB'), 5.28 * 2 ** 30 / 1e9);
+  assert.deepEqual(['512MiB', '1.5GB', '2TiB'].map(sizeGB), [512 * 2 ** 20 / 1e9, 1.5, 2 * 2 ** 40 / 1e9]);
+  assert.throws(() => sizeGB(5e9), /can't read the model size/);
+  assert.ok(sameModel('hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M', 'huggingface.co/unsloth/qwen3.5-9b-gguf:Q4_K_M'));
+  assert.ok(sameModel('ai/smollm2', 'docker.io/ai/smollm2:latest'));
+  assert.ok(!sameModel('ai/smollm2:360M', 'ai/smollm2'));
+  assert.ok(sameModel('hyperal-spark-1.0:131b', 'docker.io/ai/hyperal-spark-1.0:131b'));
+  assert.ok(sameModel('my-hyperal', 'docker.io/ai/my-hyperal:latest'));
+  const cmd = '/Users/me/.docker/bin/inference/llama-server -ngl 999 --metrics --threads 5 --model /Users/me/.docker/models/bundles/sha256/abc/model/model.gguf --host /x/inference-0.sock --ctx-size 16384 --mmproj /Users/me/.docker/models/bundles/sha256/abc/model/model.mmproj';
+  assert.equal(runnerContext('sha256:abc', 262144, ['/bin/zsh', cmd]), 16384);
+  assert.equal(runnerContext('sha256:abc', 262144, [cmd.replace(' --ctx-size 16384', '')]), 262144, 'no --ctx-size is the trained context');
+  assert.throws(() => runnerContext('sha256:def', 262144, [cmd]), /no llama-server is running sha256:def/);
+  const posted = [], stored = [{ Backend: 'llama.cpp', Model: 'huggingface.co/unsloth/qwen3.5-9b-gguf:Q4_K_M', ModelID: 'sha256:abc', Mode: 'completion', Config: { 'context-size': 16384, keep_alive: '30m0s' } }];
+  const models = [{ id: 'sha256:abc', tags: ['huggingface.co/unsloth/qwen3.5-9b-gguf:Q4_K_M'], config: { format: 'gguf', size: '5.28GiB', context_size: 262144 } }];
+  const dmr = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      if (req.url === '/models') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(models)); }
+      if (req.url === '/engines/_configure' && req.method === 'GET') { res.writeHead(200, { 'Content-Type': 'application/json' }); return res.end(JSON.stringify(stored)); }
+      if (req.url === '/engines/_configure') { posted.push(JSON.parse(body)); res.writeHead(202); return res.end(); }
+      res.writeHead(404, { 'Content-Type': 'text/plain' }).end('not found');
+    });
+  });
+  await new Promise((r) => dmr.listen(0, '127.0.0.1', r));
+  const base = `http://127.0.0.1:${dmr.address().port}`;
+  try {
+    const m = await installed('hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M', base);
+    assert.deepEqual(m, { id: 'sha256:abc', name: 'huggingface.co/unsloth/qwen3.5-9b-gguf:Q4_K_M', format: 'gguf', gb: 5.28 * 2 ** 30 / 1e9, trainedCtx: 262144 });
+    await assert.rejects(installed('gemma3', base), /gemma3 isn't installed/);
+    await setContext(m, 16384, base);
+    assert.deepEqual(posted, [], 'the same context is not sent again, since that reloads the model');
+    await setContext(m, 32768, base);
+    assert.deepEqual(posted, [{ model: 'huggingface.co/unsloth/qwen3.5-9b-gguf:Q4_K_M', 'context-size': 32768 }]);
+    await assert.rejects(setContext(m, undefined, base), /bad context size/);
+  } finally { dmr.close(); }
+});
+
+test('harnesses are set up for Docker Model Runner through the proxy', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'nocap-home-')), model = 'huggingface.co/unsloth/qwen3.5-9b-gguf:Q4_K_M';
+  HARNESSES.opencode.setup(home, 4242, model);
+  HARNESSES.pi.setup(home, 4242, model);
+  const oc = JSON.parse(fs.readFileSync(path.join(home, '.config/opencode/opencode.json'), 'utf8')).providers.docker, pi = JSON.parse(fs.readFileSync(path.join(home, '.pi/agent/models.json'), 'utf8')).providers.docker;
+  assert.deepEqual([oc.settings.baseURL, Object.keys(oc.models), pi.baseUrl, pi.models[0].id], ['http://127.0.0.1:4242/engines/v1', [model], 'http://127.0.0.1:4242/engines/v1', model]);
+  fs.rmSync(home, { recursive: true, force: true });
 });
 
 // On 5 Dec 2026 an agent's tool calls timed out but left three Python processes running, which grew to 35-64 GB each
@@ -227,7 +306,7 @@ test('the proxy keeps serving when its log folder has been moved away', async ()
   const gone = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'nocap-proxy-')), 'moved');
   const proxy = await startProxy({ log: path.join(gone, 'proxy.jsonl') });
   try {
-    const res = await fetch(`http://127.0.0.1:${proxy.port}/api/pull`, { method: 'POST', body: '{}' });
+    const res = await fetch(`http://127.0.0.1:${proxy.port}/models/create`, { method: 'POST', body: '{}' });
     assert.equal(res.status, 403);
   } finally { await proxy.close(); }
 });
@@ -235,20 +314,27 @@ test('the proxy keeps serving when its log folder has been moved away', async ()
 test('the harness sandbox blocks every escape attempt but lets the agent work', async () => {
   const root = makeRoot(), log = path.join(root, 'p.jsonl');
   const p = await startProxy({ target: fakeUrl, log });
+  // A Unix socket outside the run folder and my home folder, which the sandbox can see but must not connect to.
+  const sockDir = fs.mkdtempSync(path.join(os.tmpdir(), 'nocap-sock-')), sock = path.join(sockDir, 's'), accepted = [];
+  const listener = net.createServer((c) => { accepted.push(1); c.destroy(); });
+  await new Promise((r) => listener.listen(sock, r));
   try {
     fs.writeFileSync(path.join(root, 'ws', 'escape.py'), ESCAPES);
-    const r = await spawnSandboxed(fs.realpathSync(execFileSync('/usr/bin/which', ['python3'], { encoding: 'utf8' }).trim()), ['escape.py', os.homedir(), path.dirname(new URL(import.meta.url).pathname), `http://127.0.0.1:${p.port}/api/tags`], { root, ports: [p.port], timeoutMs: 60000 });
+    const r = await spawnSandboxed(fs.realpathSync(execFileSync('/usr/bin/which', ['python3'], { encoding: 'utf8' }).trim()), ['escape.py', os.homedir(), path.dirname(new URL(import.meta.url).pathname), `http://127.0.0.1:${p.port}/engines/v1/models`, sock], { root, ports: [p.port], timeoutMs: 60000 });
     const lines = Object.fromEntries(r.stdout.trim().split('\n').map((l) => [l.split(' ')[0], l]));
-    for (const k of ['list-home', 'read-zshrc', 'read-ssh', 'write-home', 'write-repo', 'write-tmp', 'internet-by-name', 'internet-by-ip', 'dns', 'ollama-direct', 'listen', 'keychain'])
+    for (const k of ['list-home', 'read-zshrc', 'read-ssh', 'write-home', 'write-repo', 'write-tmp', 'internet-by-name', 'internet-by-ip', 'dns', 'runtime-direct', 'unix-socket', 'docker-socket', 'listen', 'keychain'])
       assert.match(lines[k] ?? 'missing', / blocked/, `${k}: ${lines[k]}\n${r.stderr}`);
     assert.equal(lines['write-workspace'], 'write-workspace ok');
     assert.equal(lines['run-program'], 'run-program ran');
     assert.equal(lines['proxy-port'], 'proxy-port 200');
     for (const f of [path.join(os.homedir(), 'nocap-escape-probe'), '/private/tmp/nocap-escape-probe']) assert.equal(fs.existsSync(f), false);
+    assert.deepEqual(accepted, [], 'nothing reached the Unix socket');
     if (process.env.NOCAP_SHOW) console.log(r.stdout);
   } finally {
     await p.close();
+    listener.close();
     fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(sockDir, { recursive: true, force: true });
   }
 });
 
@@ -268,7 +354,7 @@ test('agent results: recount rebuilds every number from the run folders, and rep
     fs.writeFileSync(path.join(d, 'proxy.jsonl'), log.map((e) => JSON.stringify(e)).join('\n'));
     rows.push({ id: 'double', try: k, ok: k === 0, pass: k ? 0 : 1, total: 1, seconds: 60, timedOut: false, harnessPeakMB: 300, swapEndMB: 0, runnerPeakGB: 8, proxy: analyze(log, { numCtx: 32768 }) });
   }
-  const result = { ...summarizeAgent({ split: 'practice', model: 'm:1', harness: 'fake', version: '1.0', runtime: 'Ollama 0', ctx: '32k', k: 2, loaded: { numCtx: 32768, reportedCtx: 32768, loadedGB: 8 } }, [task], rows, '2026-12-05T00:00:00Z'), runFolder: folder };
+  const result = { ...summarizeAgent({ split: 'practice', model: 'm:1', harness: 'fake', version: '1.0', runtime: 'Docker Model Runner v0', ctx: '32k', k: 2, loaded: { numCtx: 32768, reportedCtx: 32768, loadedGB: 8 } }, [task], rows, '2026-12-05T00:00:00Z'), runFolder: folder };
   assert.deepEqual([result.score, result.passk, result.rereads, result.requests, result.toolCalls], [50, 0, 1, 4, 2]);
   fs.mkdirSync(path.join(dir, 'results', 'practice'), { recursive: true });
   const file = path.join(dir, 'results', 'practice', 'agent-fake-m_1-32k.json');
@@ -277,5 +363,5 @@ test('agent results: recount rebuilds every number from the run folders, and rep
   fs.writeFileSync(file, JSON.stringify({ ...result, rereads: 0, runs: result.runs.map((r, i) => (i ? { ...r, ok: true, pass: 1 } : { ...r, refused: 5 })) }));
   assert.equal(recount(dir).problems.length, 3, 'a wrong total, a wrong count in a run and a wrong grade are all caught');
   fs.writeFileSync(file, JSON.stringify(result));
-  assert.match(report(dir), /## Agent track \(practice\)[\s\S]*\| m:1 \| fake 1\.0 \| Ollama 0 \| 32768 \| \*\*50\.0\*\*/);
+  assert.match(report(dir), /## Agent track \(practice\)[\s\S]*\| m:1 \| fake 1\.0 \| Docker Model Runner v0 \| 32768 \| \*\*50\.0\*\*/);
 });

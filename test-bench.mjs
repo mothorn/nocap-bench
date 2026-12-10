@@ -32,7 +32,10 @@ const REPLIES = [
 ];
 
 let server, url, dir;
-const seen = { images: 0, unloaded: [], auth: [] };
+const seen = { images: 0, unloaded: [], auth: [], configured: [], bodies: [] };
+// A fake Docker Model Runner. Its stored contexts start empty, like a fresh install.
+const MODELS = [['fake', '1GiB'], ['fake-2', '1GiB'], ['huge', '50GiB']].map(([name, size], i) => ({ id: `sha256:${i}`, tags: [`${name}:latest`], config: { format: 'gguf', size, context_size: 262144 } }));
+const contexts = new Map();
 before(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'nocap-test-'));
   fs.mkdirSync(path.join(dir, 'practice', 'images'), { recursive: true });
@@ -47,14 +50,16 @@ before(async () => {
     req.on('data', (c) => { body += c; });
     req.on('end', () => {
       const send = (x, status = 200) => { res.writeHead(status, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(x)); };
-      if (req.url === '/api/tags') return send({ models: [{ name: 'fake:latest', size: 1e9 }, { name: 'fake-2:latest', size: 1e9 }, { name: 'huge:latest', size: 50e9 }] });
-      if (req.url === '/api/ps') return send({ models: [{ name: 'other:latest' }] });
-      if (req.url === '/api/generate') { seen.unloaded.push(JSON.parse(body).model); return send({}); }
+      if (req.url === '/models') return send(MODELS);
+      if (req.url === '/engines/ps') return send([{ backend_name: 'llama.cpp', model_name: 'other:latest' }, { backend_name: 'llama.cpp', model_name: 'FAKE' }]);
+      if (req.url === '/engines/unload') { seen.unloaded.push(...JSON.parse(body).models); return send({ unloaded_runners: 1 }); }
+      if (req.url === '/engines/_configure' && req.method === 'GET') return send([...contexts].map(([Model, size]) => ({ Backend: 'llama.cpp', Model, ModelID: MODELS.find((m) => m.tags[0] === Model)?.id, Mode: 'completion', Config: { 'context-size': size, keep_alive: '5m0s' } })));
+      if (req.url === '/engines/_configure') { const c = JSON.parse(body); seen.configured.push([c.model, c['context-size']]); contexts.set(c.model, c['context-size']); return send('', 202); }
       const b = JSON.parse(body), msg = b.messages.at(-1);
       const text = typeof msg.content === 'string' ? msg.content : msg.content.find((c) => c.type === 'text').text;
       seen.images += (msg.images?.length ?? 0) + (Array.isArray(msg.content) ? msg.content.filter((c) => c.type === 'image_url').length : 0);
       const reply = REPLIES.find(([k]) => text.includes(k))?.[1] ?? 'no idea';
-      if (req.url === '/api/chat') return send({ message: { content: reply }, prompt_eval_count: 10, eval_count: 20 });
+      if (req.url === '/engines/v1/chat/completions') { seen.bodies.push(b); return send({ choices: [{ message: { content: reply, reasoning_content: 'hmm' } }], usage: { prompt_tokens: 10, completion_tokens: 20 } }); }
       if (req.url === '/v1/chat/completions') {
         seen.auth.push(req.headers.authorization);
         if (req.headers.authorization !== 'Bearer test-key') return send({ error: 'Incorrect API key provided: test-k***' }, 401);
@@ -68,7 +73,7 @@ before(async () => {
 });
 after(() => { server.close(); fs.rmSync(dir, { recursive: true, force: true }); });
 
-const opts = (extra) => ({ dir, split: 'practice', model: 'fake', api: 'ollama', url, k: 2, timeoutMs: 30000, quiet: true, ...extra });
+const opts = (extra) => ({ dir, split: 'practice', model: 'fake', api: 'docker', url, ctx: '32k', k: 2, timeoutMs: 30000, quiet: true, ...extra });
 
 test('check accepts good tasks and names every broken one', () => {
   assert.deepEqual(validate(dir, 'practice').problems, []);
@@ -124,7 +129,10 @@ test('run grades code and answers, catches tampering, and scores with error bars
   assert.equal(r.flagged, 2);
   assert.equal(r.tokensPerAttempt, 30);
   assert.ok(seen.images >= 2);
-  assert.deepEqual([...new Set(seen.unloaded)], ['other:latest']);
+  assert.deepEqual([...new Set(seen.unloaded)], ['other:latest'], 'only other models are unloaded, whatever the case of the name');
+  assert.deepEqual(seen.configured, [['fake:latest', 32768]], 'the context is set before the first request');
+  assert.ok(seen.bodies.every((x) => x.model === 'fake:latest'), 'requests use the name the model is stored under');
+  assert.equal(r.ctx, 32768);
   const trials = fs.readFileSync(log, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.equal(trials.length, 14);
   assert.deepEqual(trials.filter((t) => t.id === 'a4').map((t) => t.answer), ['Paris', 'Rome']);
@@ -142,8 +150,14 @@ test('an OpenAI-style server gives the same grades, and a bad key stops the run 
 test('the final only runs on machines we control, and big models are refused on this Mac', async () => {
   await assert.rejects(runSplit(opts({ split: 'final', api: 'openai', url: 'https://api.example.com/v1' })), /machines we control/);
   await assert.rejects(runSplit(opts({ model: 'huge' })), /too big/);
+  await assert.rejects(runSplit(opts({ model: 'missing' })), /missing isn't installed/);
+  await assert.rejects(runSplit(opts({ ctx: 'default' })), /--ctx is one of 4k, 32k/);
   const { result: r } = await runSplit(opts({ split: 'final', k: 1 }));
   assert.equal(r.tasks.length, 3);
+  await runSplit(opts({ split: 'final', k: 1, ctx: '4k', think: 'off' }));
+  assert.deepEqual([seen.bodies.at(-1).chat_template_kwargs, seen.bodies.at(-1).reasoning_effort], [{ enable_thinking: false }, undefined]);
+  assert.deepEqual(seen.configured.filter(([m]) => m === 'fake:latest'), [['fake:latest', 32768], ['fake:latest', 4096]], 'a context already stored is not sent again, since that reloads the model');
+  assert.ok(!seen.configured.some(([m]) => m === 'huge:latest'), 'a model too big is refused before anything changes');
 });
 
 test('compare gives a paired difference with a 95% interval', () => {
@@ -170,6 +184,7 @@ test('signature: blind entries, a sandboxed gallery, and judges averaged on reve
   const prompt = path.join(dir, 'signature', 'prompt.txt');
   const one = await signature({ ...opts(), prompt, model: 'fake' });
   const two = await signature({ ...opts(), prompt, model: 'fake-2', think: 'high' });
+  assert.deepEqual([seen.bodies.at(-1).chat_template_kwargs, seen.bodies.at(-1).reasoning_effort], [{ enable_thinking: true }, 'high']);
   const g = gallery(dir, prompt);
   assert.equal(g.entries, 2);
   const page = fs.readFileSync(g.file, 'utf8');
