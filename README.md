@@ -1,6 +1,6 @@
 # NoCap Bench
 
-NoCap Bench is my benchmark for measuring how capable a language model really is. I built it to score the [Asterow](https://github.com/mothorn/hyperal) models (first called Hyperal), and it runs on any other model as well. "No cap" is slang for "no lie": the scores are meant to be trustworthy, and the bench specifically counts how often a model caps, meaning it states a wrong answer with high confidence.
+NoCap Bench is my benchmark for measuring how capable a language model really is. I built it to score the [Asterow](https://github.com/mothorn/asterow) models (first called Hyperal), and it runs on any other model as well. "No cap" is slang for "no lie": the scores are meant to be trustworthy, and the bench specifically counts how often a model caps, meaning it states a wrong answer with high confidence.
 
 It has two parts. The signature test is a single public prompt whose results anyone can judge at a glance. The core is a sealed set of tasks that are graded automatically on my Mac and reported with confidence intervals.
 
