@@ -93,10 +93,10 @@ I checked the numbers in two ways. `recount` rebuilt every count from the proxy 
 ## Next
 - The four setups again on Docker Model Runner, at 4K and 32K, to compare the two runtimes.
 - MLX against GGUF on the same models, and llama.cpp's own server and mlx-lm as runtimes.
-- More harnesses (Hermes Agent, OpenClaw, Open Hyperal) and more tasks, including JavaScript.
+- More harnesses (Hermes Agent, OpenClaw, Asterow Workbench) and more tasks, including JavaScript.
 - More tries per task, so smaller differences, like Pi's gains at 32K, can be told apart from noise.
 - The Mac Studio and volunteer machines for bigger setups.
-- A small Hyperal model fine-tuned on the failures this track finds.
+- A small Asterow model fine-tuned on the failures this track finds.
 
 ## Risks
 - Harnesses and runtimes change every week, so every result records exact versions.

@@ -1,6 +1,6 @@
 # NoCap Bench
 
-NoCap Bench is my benchmark for measuring how capable a language model really is. I built it to score the [Hyperal](https://github.com/mothorn/hyperal) models, and it runs on any other model as well. "No cap" is slang for "no lie": the scores are meant to be trustworthy, and the bench specifically counts how often a model caps, meaning it states a wrong answer with high confidence.
+NoCap Bench is my benchmark for measuring how capable a language model really is. I built it to score the [Asterow](https://github.com/mothorn/hyperal) models (first called Hyperal), and it runs on any other model as well. "No cap" is slang for "no lie": the scores are meant to be trustworthy, and the bench specifically counts how often a model caps, meaning it states a wrong answer with high confidence.
 
 It has two parts. The signature test is a single public prompt whose results anyone can judge at a glance. The core is a sealed set of tasks that are graded automatically on my Mac and reported with confidence intervals.
 
@@ -99,7 +99,7 @@ The interval runs from about 28 to 97 because eight tasks are far too few. At a 
    Terminal-Bench runs an agent that tries to cheat every task, and DeepSWE caught agents reading the real fix from git history. `test-runner.mjs` checks that faked results, early exits and reading the tests all fail here.
 4. Someone other than the author checks every task (`checked_by`). Humanity's Last Exam shows why: keeping only questions that models fail also keeps wrong answer keys, and reviews found roughly 18 to 29% of its biology and chemistry keys were wrong ([HLE](https://arxiv.org/abs/2501.14249), [FutureHouse](https://www.futurehouse.org/research-announcements/hle-exam)).
 5. Questions come in variants. An answer task can carry reworded versions with new numbers, and the tries rotate through them. GSM-Symbolic showed scores drop when only the numbers change ([GSM-Symbolic](https://arxiv.org/abs/2410.05229)).
-6. Every task carries a canary string, so anyone training models can filter the bench out, as BIG-bench did. `filter.mjs` finds training text that is too close to a bench task. Hyperal's training data goes through it before every training run, and no model is ever trained or tuned on any of the bench.
+6. Every task carries a canary string, so anyone training models can filter the bench out, as BIG-bench did. `filter.mjs` finds training text that is too close to a bench task. Asterow's training data goes through it before every training run, and no model is ever trained or tuned on any of the bench.
 7. The set is calibrated.
    - `audit` flags tasks that every model solves (no signal), tasks no model solves (recheck the key) and tasks that stronger models fail more often. In one study, up to 84% of the questions that last check flagged had real flaws ([item analysis](https://arxiv.org/abs/2511.16842)).
    - I keep the top score between 50 and 70%, as Aider Polyglot tuned its set for headroom ([Aider](https://aider.chat/2024/12/21/polyglot.html)).
@@ -109,7 +109,7 @@ The interval runs from about 28 to 97 because eight tasks are far too few. At a 
 11. Every task records the date it was written. Results keep per-task scores, so a model can be rescored on only the tasks written after its release, which is LiveCodeBench's defence against contamination ([LiveCodeBench](https://arxiv.org/abs/2403.07974)).
 
 ## Writing tasks
-Tasks are written by people (me and friends), taken from human-written open sources with their license recorded (the agent track's Exercism exercises), or written by a neutral model that isn't a base or teacher of any Hyperal model (such as gpt-oss-120b). A second person or model checks each one. Each task is one object in `questions.json`:
+Tasks are written by people (me and friends), taken from human-written open sources with their license recorded (the agent track's Exercism exercises), or written by a neutral model that isn't a base or teacher of any Asterow model (such as gpt-oss-120b). A second person or model checks each one. Each task is one object in `questions.json`:
 
 | Field | For | Meaning |
 |---|---|---|
@@ -131,12 +131,12 @@ It needs macOS (the runner's sandbox is `sandbox-exec`), Node 24.2 or newer, Pyt
 
 ```bash
 node bench.mjs check practice
-NOCAP_MAX_GB=70 node bench.mjs run final --model hyperal-spark-1.0:131b --think high
+NOCAP_MAX_GB=70 node bench.mjs run final --model asterow-field-1.0:131b --think high
 node bench.mjs run semi --api openai --url https://example.com/v1 --key-env SOME_API_KEY --model some-model --price-in 3 --price-out 15
 node bench.mjs compare results/final/a.json results/final/b.json
 node bench.mjs audit final
 node bench.mjs report
-NOCAP_MAX_GB=70 node bench.mjs signature --model hyperal-spark-1.0:131b
+NOCAP_MAX_GB=70 node bench.mjs signature --model asterow-field-1.0:131b
 node bench.mjs gallery
 node bench.mjs reveal
 node bench.mjs agent practice --model hf.co/unsloth/Qwen3.5-9B-GGUF:Q4_K_M --harness opencode --ctx 32k --k 2
